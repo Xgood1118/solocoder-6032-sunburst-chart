@@ -1,0 +1,44 @@
+<head>
+  <script src="//cdn.jsdelivr.net/npm/sunburst-chart"></script>
+  <!--<script src="../../dist/sunburst-chart.js"></script>-->
+
+  <style>body { margin: 0 }</style>
+</head>
+<body>
+  <div id="chart"></div>
+
+  <script type="module">
+    import { scaleOrdinal } from 'https://esm.sh/d3-scale';
+    import { schemePaired } from 'https://esm.sh/d3-scale-chromatic';
+
+    const CHILDREN_PROB_DECAY = 0.15; // per level
+    const MAX_CHILDREN = 20;
+    const MAX_VALUE = 100;
+
+    function genNode(name='root', probOfChildren=1) {
+      if (Math.random() < probOfChildren) {
+        return {
+          name,
+          children: [...Array(Math.round(Math.random() * MAX_CHILDREN))]
+            .map((_, i) => genNode(i, probOfChildren - CHILDREN_PROB_DECAY))
+        }
+      } else {
+        return {
+          name,
+          value: Math.round(Math.random() * MAX_VALUE)
+        }
+      }
+    }
+
+    const color = scaleOrdinal(schemePaired);
+
+    new Sunburst(document.getElementById('chart'))
+      .data(genNode())
+      .color(d => color(d.name))
+      .minSliceAngle(.4)
+      .excludeRoot(true)
+      .maxLevels(6)
+      .showLabels(false)
+      .tooltipContent((d, node) => `Size: <i>${node.value}</i>`);
+  </script>
+</body>
