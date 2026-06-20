@@ -8,10 +8,13 @@ import { transition as d3Transition } from 'd3-transition';
 import Kapsule from 'kapsule';
 import accessorFn from 'accessor-fn';
 import Tooltip from 'float-tooltip';
-import  { measureTextWidth } from './text';
+import  { measureTextWidth, ellipsisText, wrapText, escapeHtml } from './text';
 
 const TEXT_FONTSIZE = 12;
 const TEXT_STROKE_WIDTH = 5;
+const MAX_LABEL_LINES = 3;
+const MIN_WRAP_FONTSIZE = 7;
+const MIN_ARC_FOR_LABEL = 0.02; // minimum angular width ratio to show any label
 
 export default Kapsule({
 
@@ -34,9 +37,28 @@ export default Kapsule({
     radiusScaleExponent: { default: 0.5 }, // radius decreases quadratically outwards to preserve area
     showLabels: { default: true },
     handleNonFittingLabel: {},
+    labelWrapMode: { default: 'hide' }, // hide, truncate, wrap
+    maxLabelLines: { default: MAX_LABEL_LINES },
     tooltipContent: { default: d => '', triggerUpdate: false },
     tooltipTitle: { default: null, triggerUpdate: false },
     showTooltip: { default: d => true, triggerUpdate: false},
+    showSearch: { default: false },
+    searchQuery: {
+      default: '',
+      triggerUpdate: false,
+      onChange: function(val, state) {
+        if (state.initialised && state.layoutData) {
+          const query = val || '';
+          state.searchResults = this._searchNodes(query);
+          state.searchSelectedIdx = state.searchResults.length > 0 ? 0 : -1;
+          if (state.searchInput) {
+            state.searchInput.node().value = query;
+          }
+          this._updateSearchDropdown && this._updateSearchDropdown();
+          this._updateHighlight && this._updateHighlight();
+        }
+      }
+    },
     focusOnNode: {
       onChange: function(d, state) {
         if (d && state.initialised) {
@@ -52,6 +74,7 @@ export default Kapsule({
         }
       }
     },
+    onSearch: { triggerUpdate: false },
     onClick: { triggerUpdate: false },
     onRightClick: { triggerUpdate: false },
     onHover: { triggerUpdate: false },
@@ -71,7 +94,6 @@ export default Kapsule({
         d3Partition().padding(0)(hierData);
 
         if (state.excludeRoot) {
-          // re-scale y values if excluding root
           const yScale = scaleLinear()
             .domain([hierData.y1 - hierData.y0, 1]);
 
@@ -81,22 +103,115 @@ export default Kapsule({
           });
         }
 
+        const sizeOf = accessorFn(state.size);
+
         hierData.descendants().forEach((d, i) => {
-          d.id = i; // Mark each node with a unique ID
-          d.data.__dataNode = d; // Dual-link data nodes
+          d.id = i;
+          d.data.__dataNode = d;
+
+          const nodeSize = Number(sizeOf(d.data)) || 0;
+          let chainVal = 0;
+          let cur = d;
+          while (cur) {
+            const curSize = Number(sizeOf(cur.data)) || 0;
+            chainVal += curSize;
+            cur = cur.parent;
+          }
+          d.chainValue = chainVal;
+          d.nodeSize = nodeSize;
         });
 
         state.layoutData = hierData.descendants();
+        state.rootNode = hierData;
       }
+    },
+
+    _searchNodes: function(state, query) {
+      if (!query || !state.layoutData) return [];
+
+      const nameOf = accessorFn(state.label);
+      const queryLower = query.toLowerCase().trim();
+
+      const pathSeparators = ['.', '->', '→', '/', '\\'];
+      let pathParts = null;
+
+      for (const sep of pathSeparators) {
+        if (queryLower.includes(sep)) {
+          pathParts = queryLower.split(sep).map(s => s.trim()).filter(s => s);
+          break;
+        }
+      }
+
+      const results = [];
+
+      for (const d of state.layoutData) {
+        const name = nameOf(d.data).toString().toLowerCase();
+
+        if (pathParts) {
+          const pathStack = [];
+          let cur = d;
+          while (cur) {
+            pathStack.unshift(nameOf(cur.data).toString().toLowerCase());
+            cur = cur.parent;
+          }
+
+          let matchIdx = 0;
+          for (const part of pathParts) {
+            const foundIdx = pathStack.findIndex((n, i) => i >= matchIdx && n.includes(part));
+            if (foundIdx === -1) {
+              matchIdx = -1;
+              break;
+            }
+            matchIdx = foundIdx + 1;
+          }
+
+          if (matchIdx !== -1) {
+            results.push(d);
+            continue;
+          }
+        }
+
+        if (name.includes(queryLower)) {
+          results.push(d);
+        }
+      }
+
+      results.sort((a, b) => {
+        const nameA = nameOf(a.data).toString().toLowerCase();
+        const nameB = nameOf(b.data).toString().toLowerCase();
+        const aExact = nameA === queryLower;
+        const bExact = nameB === queryLower;
+        if (aExact && !bExact) return -1;
+        if (!aExact && bExact) return 1;
+        const aStartsWith = nameA.startsWith(queryLower);
+        const bStartsWith = nameB.startsWith(queryLower);
+        if (aStartsWith && !bStartsWith) return -1;
+        if (!aStartsWith && bStartsWith) return 1;
+        return a.depth - b.depth;
+      });
+
+      return results;
+    },
+
+    _getNodePath: function(state, d) {
+      const nameOf = accessorFn(state.label);
+      const path = [];
+      let cur = d;
+      while (cur) {
+        path.unshift(nameOf(cur.data));
+        cur = cur.parent;
+      }
+      return path;
     }
   },
 
   init: function(domNode, state) {
-    state.chartId = Math.round(Math.random() * 1e12); // Unique ID for DOM elems
+    const _this = this;
+    state.chartId = Math.round(Math.random() * 1e12);
 
     state.radiusScale = scalePow();
     state.angleScale = scaleLinear()
-      .domain([0, 10]) // For initial build-in animation
+      .domain([0, 10])
       .range([0, 2 * Math.PI])
       .clamp(true);
 
@@ -109,6 +224,66 @@ export default Kapsule({
     const el = d3Select(domNode)
       .append('div').attr('class', 'sunburst-viz');
 
+    state.searchContainer = el.append('div').attr('class', 'search-container');
+
+    state.searchInput = state.searchContainer.append('input')
+      .attr('type', 'text')
+      .attr('class', 'search-input')
+      .attr('placeholder', 'Search nodes...')
+      .on('input', function() {
+        const query = this.value;
+        state.searchQuery = query;
+        state.searchResults = _this._searchNodes(query);
+        state.searchSelectedIdx = state.searchResults.length > 0 ? 0 : -1;
+        _this._updateSearchDropdown();
+        _this._updateHighlight();
+        state.onSearch && state.onSearch(query, state.searchResults.map(d => d.data));
+      })
+      .on('keydown', function(ev) {
+        const results = state.searchResults;
+        if (!results || !results.length) return;
+
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          state.searchSelectedIdx = (state.searchSelectedIdx + 1) % results.length;
+          _this._updateSearchDropdown();
+          _this._highlightSearchSelection();
+        } else if (ev.key === 'ArrowUp') {
+          ev.preventDefault();
+          state.searchSelectedIdx = state.searchSelectedIdx <= 0
+            ? results.length - 1
+            : state.searchSelectedIdx - 1;
+          _this._updateSearchDropdown();
+          _this._highlightSearchSelection();
+        } else if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (state.searchSelectedIdx >= 0 && results[state.searchSelectedIdx]) {
+            const node = results[state.searchSelectedIdx];
+            _this.focusOnNode(node.data);
+            state.searchInput.node().blur();
+            state.searchContainer.select('.search-dropdown').style('display', 'none');
+          }
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          state.searchInput.node().blur();
+          state.searchContainer.select('.search-dropdown').style('display', 'none');
+        }
+      })
+      .on('focus', function() {
+        if (state.searchResults && state.searchResults.length > 0) {
+          state.searchContainer.select('.search-dropdown').style('display', 'block');
+        }
+      })
+      .on('blur', function() {
+        setTimeout(() => {
+          state.searchContainer.select('.search-dropdown').style('display', 'none');
+        }, 150);
+      });
+
+    state.searchDropdown = state.searchContainer.append('div')
+      .attr('class', 'search-dropdown')
+      .style('display', 'none');
+
     state.svg = el.append('svg');
     state.canvas = state.svg.append('g')
       .style('font-family', 'sans-serif')
@@ -116,24 +291,117 @@ export default Kapsule({
 
     state.tooltip = new Tooltip(el);
 
-    // Reset focus by clicking on canvas
     state.svg
-      .on('click', ev => (state.onClick || this.focusOnNode)(null, ev)) // By default reset zoom when clicking on canvas
+      .on('click', ev => (state.onClick || this.focusOnNode)(null, ev))
       .on('contextmenu', ev => {
-        if (state.onRightClick) { // By default do nothing when right-clicking on canvas
+        if (state.onRightClick) {
           state.onRightClick(null, ev);
           ev.preventDefault();
         }
       })
       .on('mouseover', ev => state.onHover && state.onHover(null, ev));
 
+    state.searchResults = [];
+    state.searchSelectedIdx = -1;
+    state.highlightedPathIds = new Set();
+
+    this._updateSearchDropdown = () => {
+      const nameOf = accessorFn(state.label);
+      const results = state.searchResults || [];
+
+      const dropdown = state.searchContainer.select('.search-dropdown');
+      dropdown.selectAll('*').remove();
+
+      if (!results.length) {
+        dropdown.style('display', 'none');
+        return;
+      }
+
+      dropdown.style('display', 'block');
+
+      results.forEach((d, i) => {
+        const item = dropdown.append('div')
+          .attr('class', `search-item${i === state.searchSelectedIdx ? ' selected' : ''}`)
+          .on('mousedown', (ev) => {
+            ev.preventDefault();
+            _this.focusOnNode(d.data);
+            state.searchInput.node().value = nameOf(d.data);
+            state.searchQuery = nameOf(d.data);
+            dropdown.style('display', 'none');
+          });
+
+        const path = [];
+        let cur = d;
+        while (cur) {
+          path.unshift(escapeHtml(nameOf(cur.data)));
+          cur = cur.parent;
+        }
+        item.html(`<span class="search-path">${path.join(' → ')}</span>`);
+      });
+    };
+
+    this._updateHighlight = () => {
+      const highlightIds = new Set();
+      const results = state.searchResults || [];
+
+      if (results.length > 0) {
+        results.forEach(d => {
+          let cur = d;
+          while (cur) {
+            highlightIds.add(cur.id);
+            cur = cur.parent;
+          }
+        });
+      }
+
+      state.highlightedPathIds = highlightIds;
+
+      state.canvas.selectAll('.slice')
+        .classed('search-highlight', d => highlightIds.has(d.id))
+        .classed('search-dim', d => highlightIds.size > 0 && !highlightIds.has(d.id));
+    };
+
+    this._highlightSearchSelection = () => {
+      const highlightIds = new Set();
+      const results = state.searchResults || [];
+      const selectedIdx = state.searchSelectedIdx;
+
+      if (selectedIdx >= 0 && results[selectedIdx]) {
+        let cur = results[selectedIdx];
+        while (cur) {
+          highlightIds.add(cur.id);
+          cur = cur.parent;
+        }
+      }
+
+      state.canvas.selectAll('.slice')
+        .classed('search-selected', d => highlightIds.has(d.id));
+    };
   },
 
   update: function(state) {
     if (state.needsReparse) {
       this._parseData();
       state.needsReparse = false;
+
+      if (state.searchQuery && state.searchQuery.trim()) {
+        state.searchResults = this._searchNodes(state, state.searchQuery);
+        state.searchSelectedIdx = state.searchResults.length > 0 ? 0 : -1;
+        this._updateSearchDropdown && this._updateSearchDropdown();
+      }
     }
+
+    state.searchContainer.style('display', state.showSearch ? null : 'none');
+
+    const formatNumber = (num) => {
+      if (typeof num !== 'number' || !isFinite(num)) return '0';
+      return num.toLocaleString();
+    };
+
+    const formatPercent = (num) => {
+      if (typeof num !== 'number' || !isFinite(num)) return '0%';
+      return `${(num * 100).toFixed(2)}%`;
+    };
 
     const maxRadius = (Math.min(state.width, state.height) / 2);
     state.radiusScale.range([maxRadius * Math.max(0, Math.min(1, state.centerRadius)), maxRadius]);
@@ -210,14 +478,31 @@ export default Kapsule({
         ev.stopPropagation();
         state.onHover && state.onHover(d.data, ev);
 
+        const rootValue = state.rootNode ? state.rootNode.value : 0;
+        const parentValue = d.parent ? d.parent.value : rootValue;
+        const arcPercent = parentValue ? d.value / parentValue : 0;
+        const globalPercent = rootValue ? d.value / rootValue : 0;
+
+        const depthDisplay = state.excludeRoot ? d.depth - 1 : d.depth;
+
+        const extraInfo = `
+          <div class="tooltip-stats">
+            <div class="tooltip-stat"><span class="stat-label">Value:</span> <span class="stat-value">${formatNumber(d.value)}</span></div>
+            <div class="tooltip-stat"><span class="stat-label">Of parent:</span> <span class="stat-value">${formatPercent(arcPercent)}</span></div>
+            <div class="tooltip-stat"><span class="stat-label">Of total:</span> <span class="stat-value">${formatPercent(globalPercent)}</span></div>
+            <div class="tooltip-stat"><span class="stat-label">Depth:</span> <span class="stat-value">${depthDisplay}</span></div>
+            <div class="tooltip-stat"><span class="stat-label">Chain value:</span> <span class="stat-value">${formatNumber(d.chainValue)}</span></div>
+          </div>
+        `;
+
         state.tooltip.content(!!state.showTooltip(d.data, d) && `<div class="tooltip-title">${
           state.tooltipTitle
             ? state.tooltipTitle(d.data, d)
             : getNodeStack(d)
               .slice(state.excludeRoot ? 1 : 0)
-              .map(d => nameOf(d.data))
+              .map(d => escapeHtml(nameOf(d.data)))
               .join(' &rarr; ')
-        }</div>${state.tooltipContent(d.data, d)}`);
+        }</div>${extraInfo}${state.tooltipContent(d.data, d)}`);
       })
       .on('mouseout', () => state.tooltip.content(false));
 
@@ -259,10 +544,19 @@ export default Kapsule({
 
     allSlices
       .style('opacity', 1)
-      .attr('class', d => [
-        'slice',
-        ...(`${nodeClassNameOf(d.data) || ''}`.split(' ').map(str => str.trim()))
-      ].filter(s => s).join(' '));
+      .attr('class', d => {
+        const classes = [
+          'slice',
+          ...(`${nodeClassNameOf(d.data) || ''}`.split(' ').map(str => str.trim()))
+        ];
+        if (state.highlightedPathIds && state.highlightedPathIds.has(d.id)) {
+          classes.push('search-highlight');
+        }
+        if (state.highlightedPathIds && state.highlightedPathIds.size > 0 && !state.highlightedPathIds.has(d.id)) {
+          classes.push('search-dim');
+        }
+        return classes.filter(s => s).join(' ');
+      });
 
     allSlices.select('path.main-arc').transition(transition)
       .attrTween('d', d => () => state.arc(d))
@@ -285,33 +579,80 @@ export default Kapsule({
 
     // Label processing
     const getLabelMeta = d => {
-      if (!state.showLabels) return { label: '', fits: false };
+      if (!state.showLabels) return { label: '', fits: false, isRadial: false, lines: [], fontSize: 0 };
+
+      const rawLabel = nameOf(d.data).toString();
+      const escapedLabel = escapeHtml(rawLabel);
 
       const isRadial = (state.labelOrientation === 'auto'
         ? autoPickLabelOrientation(d)
         : state.labelOrientation) !== 'angular';
 
-      let label = nameOf(d.data);
-      let fits = isRadial ? radialTextFits(d) : angularTextFits(d);
-
-      if (!fits && state.handleNonFittingLabel) {
-        const availableSpace = isRadial ? getAvailableLabelRadialSpace(d) : getAvailableLabelAngularSpace(d);
-        const newLabel = state.handleNonFittingLabel(label, availableSpace, d);
-        if (newLabel) {
-          label = newLabel;
-          fits = true;
-        }
+      const availableArcWidth = state.angleScale(d.x1) - state.angleScale(d.x0);
+      if (availableArcWidth < MIN_ARC_FOR_LABEL) {
+        return { label: '', fits: false, isRadial, lines: [], fontSize: 0 };
       }
-      return { isRadial, label, fits };
+
+      let label = escapedLabel;
+      let fits = isRadial ? radialTextFits(d) : angularTextFits(d);
+      let lines = [];
+      let fontSize = TEXT_FONTSIZE;
+
+      if (!fits) {
+        if (state.handleNonFittingLabel) {
+          const availableSpace = isRadial ? getAvailableLabelRadialSpace(d) : getAvailableLabelAngularSpace(d);
+          const newLabel = state.handleNonFittingLabel(rawLabel, availableSpace, d);
+          if (newLabel) {
+            label = escapeHtml(newLabel);
+            fits = true;
+          }
+        } else if (state.labelWrapMode === 'truncate') {
+          const availableSpace = isRadial ? getAvailableLabelRadialSpace(d) : getAvailableLabelAngularSpace(d);
+          const truncated = ellipsisText(availableSpace, escapedLabel, TEXT_FONTSIZE, {
+            strokeWidth: TEXT_STROKE_WIDTH,
+            minRealChars: 2
+          });
+          if (truncated) {
+            label = truncated;
+            fits = true;
+          }
+        } else if (state.labelWrapMode === 'wrap') {
+          const availableSpace = isRadial ? getAvailableLabelRadialSpace(d) : getAvailableLabelAngularSpace(d);
+          const availableHeight = isRadial
+            ? state.radiusScale(d.y0) * (state.angleScale(d.x1) - state.angleScale(d.x0))
+            : (state.radiusScale(d.y1) - state.radiusScale(d.y0));
+
+          const wrapResult = wrapText(availableSpace, escapedLabel, TEXT_FONTSIZE, {
+            maxLines: state.maxLabelLines,
+            minFontSize: MIN_WRAP_FONTSIZE,
+            strokeWidth: TEXT_STROKE_WIDTH
+          });
+
+          if (wrapResult.lines.length > 0) {
+            lines = wrapResult.lines;
+            fontSize = wrapResult.fontSize;
+            fits = true;
+            label = lines[0];
+          }
+        }
+      } else {
+        lines = [label];
+        fontSize = TEXT_FONTSIZE;
+      }
+
+      return { isRadial, label, fits, lines, fontSize };
     };
     const labelMetaCache = new Map();
+
+    // Pre-populate label meta cache before any transitions
+    allSlices.each(function(d) {
+      labelMetaCache.set(d, getLabelMeta(d));
+    });
 
     // Show/hide labels
     allSlices.select('.angular-label')
       .transition(transition)
         .styleTween('display', d => () => {
-          labelMetaCache.set(d, getLabelMeta(d)); // cache label settings
-
           const { isRadial, fits } = labelMetaCache.get(d);
           return computeAngularLabels && !isRadial && fits ? null : 'none';
         });
@@ -323,15 +664,60 @@ export default Kapsule({
           return computeRadialLabels && isRadial && fits ? null : 'none';
         });
 
-    // Set labels
+    // Set angular labels
     computeAngularLabels && allSlices.selectAll('text.angular-label').selectAll('textPath')
       .transition(transition)
-        .textTween(d => () => labelMetaCache.get(d).label);
-
-    computeRadialLabels && allSlices.selectAll('g.radial-label').selectAll('text')
-      .transition(transition)
         .textTween(d => () => labelMetaCache.get(d).label)
-        .attrTween('transform', d => () => radialTextTransform(d));
+        .styleTween('font-size', d => () => `${labelMetaCache.get(d).fontSize}px`);
+
+    // Set radial labels with multi-line support
+    if (computeRadialLabels) {
+      const radialLabelGroups = allSlices.selectAll('g.radial-label');
+
+      radialLabelGroups.each(function(d) {
+        const meta = labelMetaCache.get(d);
+        const gEl = d3Select(this);
+        const lines = meta.lines && meta.lines.length > 0 ? meta.lines : [meta.label];
+        const fontSize = meta.fontSize || TEXT_FONTSIZE;
+        const lineHeight = fontSize * 1.2;
+        const totalHeight = (lines.length - 1) * lineHeight;
+        const startY = -totalHeight / 2;
+
+        gEl.selectAll('text').each(function() {
+          const textEl = d3Select(this);
+          textEl.selectAll('tspan').remove();
+
+          lines.forEach((line, i) => {
+            textEl.append('tspan')
+              .attr('x', 0)
+              .attr('dy', i === 0 ? startY : lineHeight)
+              .attr('text-anchor', 'middle')
+              .text(line);
+          });
+        });
+      });
+
+      radialLabelGroups.selectAll('text')
+        .transition(transition)
+          .styleTween('font-size', d => () => `${labelMetaCache.get(d).fontSize || TEXT_FONTSIZE}px`)
+          .attrTween('transform', d => () => radialTextTransform(d));
+    }
+
+    if (state.searchResults && state.searchResults.length > 0) {
+      const highlightIds = new Set();
+      state.searchResults.forEach(d => {
+        let cur = d;
+        while (cur) {
+          highlightIds.add(cur.id);
+          cur = cur.parent;
+        }
+      });
+      state.highlightedPathIds = highlightIds;
+
+      allSlices
+        .classed('search-highlight', d => highlightIds.has(d.id))
+        .classed('search-dim', d => highlightIds.size > 0 && !highlightIds.has(d.id));
+    }
 
     //
 

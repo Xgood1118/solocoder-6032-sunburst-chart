@@ -22,15 +22,19 @@ export interface DataNode {
   y0?: number;
   x1?: number;
   y1?: number;
+  chainValue?: number;
 }
 
 type Orientation = 'angular' | 'radial' | 'auto';
+type LabelWrapMode = 'hide' | 'truncate' | 'wrap';
 
 type CompareFn<ItemType> = (a: ItemType, b: ItemType) => number;
 
 type TooltipFn = (node: Node, dataNode: DataNode) => string;
 
 type NonFittingLabelFn = (label: string, availablePx: number, node: DataNode) => string | null | undefined | false;
+
+type SearchCallback = (query: string, results: Node[]) => void;
 
 declare class SunburstChart {
   constructor(element: HTMLElement, configOptions?: ConfigOptions);
@@ -75,12 +79,24 @@ declare class SunburstChart {
   labelOrientation(orientation: Orientation): SunburstChart;
   handleNonFittingLabel(): NonFittingLabelFn | null;
   handleNonFittingLabel(handleFn: NonFittingLabelFn | null): SunburstChart;
+  labelWrapMode(): LabelWrapMode;
+  labelWrapMode(mode: LabelWrapMode): SunburstChart;
+  maxLabelLines(): number;
+  maxLabelLines(lines: number): SunburstChart;
+
   showTooltip(): (node: Node) => boolean;
   showTooltip(showTooltipFn: (node: Node) => boolean): SunburstChart;
   tooltipTitle(): TooltipFn;
   tooltipTitle(fn: TooltipFn): SunburstChart;
   tooltipContent(): TooltipFn;
   tooltipContent(fn: TooltipFn): SunburstChart;
+
+  showSearch(): boolean;
+  showSearch(show: boolean): SunburstChart;
+  searchQuery(): string;
+  searchQuery(query: string): SunburstChart;
+  onSearch(): SearchCallback | null;
+  onSearch(cb: SearchCallback | null): SunburstChart;
 
   onClick(cb: ((node: Node, event: MouseEvent) => void) | null): SunburstChart;
   onRightClick(cb: ((node: Node, event: MouseEvent) => void) | null): SunburstChart;
